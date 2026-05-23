@@ -1,5 +1,7 @@
 import ctypes
+import ctypes.wintypes
 import math
+import os
 import signal
 import struct
 import threading
@@ -32,6 +34,10 @@ ASSET_VERSION = "2"
 ASSET_STAMP = ASSETS_DIR / ".asset_version"
 HANDLED_CONSOLE_EVENTS = {0, 1, 2, 5, 6}
 STATUS_SOUND_ALIAS = "MicTrayStatusSound"
+WM_CLOSE = 0x0010
+WM_QUERYENDSESSION = 0x0011
+WM_ENDSESSION = 0x0016
+WM_DESTROY = 0x0002
 
 
 @dataclass
@@ -48,6 +54,10 @@ class MicrophoneTrayApp:
         self.last_sound_status = None
         self.console_ctrl_handler = None
         self.signal_handlers_installed = False
+        self.shutdown_hwnd = None
+        self.shutdown_wndproc = None
+        self.shutdown_window_class = f"{APP_NAME}ShutdownWindow"
+        self.force_exit_started = False
 
         self.current_state = MicState(
             status="unavailable",
@@ -460,12 +470,29 @@ class MicrophoneTrayApp:
     # -----------------------------
     # Остановка
     # -----------------------------
-    def request_stop(self):
+    def _force_process_exit_soon(self, delay_seconds=1.0):
+        if self.force_exit_started:
+            return
+
+        self.force_exit_started = True
+
+        def _exit_later():
+            time.sleep(delay_seconds)
+            os._exit(0)
+
+        threading.Thread(target=_exit_later, daemon=True).start()
+
+    def request_stop(self, force_process_exit=False):
         if self.stop_event.is_set():
+            if force_process_exit:
+                self._force_process_exit_soon()
             return
 
         self.stop_event.set()
         self._stop_status_sound()
+
+        if force_process_exit:
+            self._force_process_exit_soon()
 
         def _stop_icon():
             try:
@@ -515,7 +542,12 @@ class MicrophoneTrayApp:
 
         def _console_handler(ctrl_type):
             if ctrl_type in HANDLED_CONSOLE_EVENTS:
-                threading.Thread(target=self.request_stop, daemon=True).start()
+                force_exit = ctrl_type in {5, 6}
+                threading.Thread(
+                    target=self.request_stop,
+                    kwargs={"force_process_exit": force_exit},
+                    daemon=True,
+                ).start()
                 return True
             return False
 
@@ -540,6 +572,124 @@ class MicrophoneTrayApp:
 
         self.console_ctrl_handler = None
 
+    def _install_shutdown_message_window(self):
+        if self.shutdown_hwnd:
+            return
+
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+
+        lresult_type = getattr(ctypes.wintypes, "LRESULT", ctypes.c_ssize_t)
+        kernel32.GetModuleHandleW.argtypes = [ctypes.wintypes.LPCWSTR]
+        kernel32.GetModuleHandleW.restype = ctypes.wintypes.HMODULE
+        user32.CreateWindowExW.restype = ctypes.wintypes.HWND
+        user32.CreateWindowExW.argtypes = [
+            ctypes.wintypes.DWORD,
+            ctypes.wintypes.LPCWSTR,
+            ctypes.wintypes.LPCWSTR,
+            ctypes.wintypes.DWORD,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.wintypes.HWND,
+            ctypes.wintypes.HMENU,
+            ctypes.wintypes.HINSTANCE,
+            ctypes.wintypes.LPVOID,
+        ]
+        user32.DefWindowProcW.restype = lresult_type
+        user32.DefWindowProcW.argtypes = [
+            ctypes.wintypes.HWND,
+            ctypes.wintypes.UINT,
+            ctypes.wintypes.WPARAM,
+            ctypes.wintypes.LPARAM,
+        ]
+        user32.DestroyWindow.argtypes = [ctypes.wintypes.HWND]
+        user32.DestroyWindow.restype = ctypes.wintypes.BOOL
+
+        wndproc_type = ctypes.WINFUNCTYPE(
+            lresult_type,
+            ctypes.wintypes.HWND,
+            ctypes.wintypes.UINT,
+            ctypes.wintypes.WPARAM,
+            ctypes.wintypes.LPARAM,
+        )
+
+        class WNDCLASS(ctypes.Structure):
+            _fields_ = [
+                ("style", ctypes.wintypes.UINT),
+                ("lpfnWndProc", wndproc_type),
+                ("cbClsExtra", ctypes.c_int),
+                ("cbWndExtra", ctypes.c_int),
+                ("hInstance", ctypes.wintypes.HINSTANCE),
+                ("hIcon", ctypes.wintypes.HICON),
+                ("hCursor", ctypes.wintypes.HCURSOR),
+                ("hbrBackground", ctypes.wintypes.HBRUSH),
+                ("lpszMenuName", ctypes.wintypes.LPCWSTR),
+                ("lpszClassName", ctypes.wintypes.LPCWSTR),
+            ]
+
+        def _wndproc(hwnd, msg, wparam, lparam):
+            if msg == WM_QUERYENDSESSION:
+                self.request_stop(force_process_exit=True)
+                return 1
+
+            if msg == WM_ENDSESSION:
+                if wparam:
+                    self.request_stop(force_process_exit=True)
+                return 0
+
+            if msg == WM_CLOSE:
+                user32.DestroyWindow(hwnd)
+                return 0
+
+            if msg == WM_DESTROY:
+                return 0
+
+            return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+        self.shutdown_wndproc = wndproc_type(_wndproc)
+        hinstance = kernel32.GetModuleHandleW(None)
+
+        wc = WNDCLASS()
+        wc.lpfnWndProc = self.shutdown_wndproc
+        wc.hInstance = hinstance
+        wc.lpszClassName = self.shutdown_window_class
+
+        try:
+            user32.RegisterClassW(ctypes.byref(wc))
+        except Exception:
+            pass
+
+        hwnd = user32.CreateWindowExW(
+            0,
+            self.shutdown_window_class,
+            f"{APP_NAME} shutdown handler",
+            0,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            hinstance,
+            None,
+        )
+
+        if hwnd:
+            self.shutdown_hwnd = hwnd
+
+    def _remove_shutdown_message_window(self):
+        if not self.shutdown_hwnd:
+            return
+
+        try:
+            ctypes.windll.user32.DestroyWindow(self.shutdown_hwnd)
+        except Exception:
+            pass
+
+        self.shutdown_hwnd = None
+
     def _setup(self, icon: pystray.Icon):
         if self.stop_event.is_set():
             icon.stop()
@@ -558,6 +708,7 @@ class MicrophoneTrayApp:
         self.ensure_assets()
         self._install_signal_handlers()
         self._install_console_ctrl_handler()
+        self._install_shutdown_message_window()
 
         try:
             self.icon.run(setup=self._setup)
@@ -565,6 +716,7 @@ class MicrophoneTrayApp:
             self.request_stop()
         finally:
             self.stop_event.set()
+            self._remove_shutdown_message_window()
             self._remove_console_ctrl_handler()
 
 
